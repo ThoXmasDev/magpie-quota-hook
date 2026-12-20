@@ -1,0 +1,553 @@
+// magpie-quota-hook — Magpie async gateway request hook for Codex 5-hour quota awareness.
+// Zero runtime dependencies. Runs in Magpie's Bun plugin host before routing.
+
+const DEFAULT_MAGPIE_URL = 'http://127.0.0.1:3425';
+const DEFAULT_QUOTA_CACHE_TTL_MS = 20_000;
+const MODELS_CACHE_TTL_MS = 5 * 60_000;
+const REMIND_MAX_INTERVAL_MS = 10 * 60_000;
+const SESSION_MAX_ENTRIES = 500;
+const SESSION_MAX_AGE_MS = 24 * 60 * 60_000;
+const FETCH_TIMEOUT_MS = 800;
+
+const MARKER_ZH_PREFIX = '[Codex额度] ';
+const MARKER_EN_PREFIX = '[CodexQuota] ';
+
+// In-memory state (resets on host reload; never writes credentials or emails to disk).
+const quotaCache = new Map(); // baseUrl -> { fetchedAt, snapshot }
+const modelsCache = new Map(); // baseUrl -> { fetchedAt, codexIds: Set<string> }
+const sessionState = new Map(); // sessionKey -> { remaining, label, reset5hAt, accountId, lastRemindedAt }
+
+function isLoopbackHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+export function normalizeMagpieUrl(rawUrl, allowRemote = false) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return DEFAULT_MAGPIE_URL;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return DEFAULT_MAGPIE_URL;
+    if (!allowRemote && !isLoopbackHost(parsed.hostname)) return DEFAULT_MAGPIE_URL;
+    return parsed.href.replace(/\/+$/, '');
+  } catch {
+    return DEFAULT_MAGPIE_URL;
+  }
+}
+
+export function resolveLang(options = {}) {
+  const raw = String(options.lang || '').trim().toLowerCase();
+  if (raw === 'en' || raw.startsWith('en-')) return 'en';
+  if (raw === 'zh' || raw.startsWith('zh-')) return 'zh';
+  return 'zh';
+}
+
+function parseRfc3339EpochSec(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function isFiveHourWindow(win) {
+  if (!win || typeof win !== 'object') return false;
+  if (win.text || win.balance != null) return false;
+  const name = String(win.name || '').trim().toLowerCase();
+  return name === '5 hours' || name === '5h' || /^5\s*(?:h|hour|hours)\b/.test(name);
+}
+
+// Produces an anonymous deterministic ID without keeping emails or raw usernames in memory.
+function anonymizeAccountId(entry, index) {
+  if (typeof entry?.pin === 'string' && entry.pin.trim()) return entry.pin.trim();
+  return `codex/acct-${index + 1}`;
+}
+
+export function normalizeMagpieQuotas(payload, now = Date.now()) {
+  const list = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : null;
+  if (!list) throw new Error('No quota data in magpie response');
+
+  const accounts = [];
+  let codexIndex = 0;
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (String(entry.provider || '').toLowerCase() !== 'codex') continue;
+    if (entry.kind && String(entry.kind).toLowerCase() !== 'subscription') continue;
+    const id = anonymizeAccountId(entry, codexIndex);
+    codexIndex += 1;
+
+    if (entry.error) {
+      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
+      continue;
+    }
+
+    const win = Array.isArray(entry.windows) ? entry.windows.find(isFiveHourWindow) : null;
+    if (!win) {
+      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
+      continue;
+    }
+
+    const reset5hAt = parseRfc3339EpochSec(win.resetsAt);
+    if (win.unlimited) {
+      accounts.push({ id, ok: true, remaining: 100, used: 0, reset5hAt });
+      continue;
+    }
+
+    const rawRem = Number.isFinite(win.remaining)
+      ? win.remaining
+      : Number.isFinite(win.used)
+        ? 100 - win.used
+        : NaN;
+    if (!Number.isFinite(rawRem)) {
+      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
+      continue;
+    }
+
+    const rem = Math.max(0, Math.min(100, Number(rawRem.toPrecision(12))));
+    accounts.push({
+      id,
+      ok: true,
+      remaining: rem,
+      used: Number((100 - rem).toPrecision(12)),
+      reset5hAt,
+    });
+  }
+
+  if (!accounts.length) throw new Error('No Codex subscription accounts in magpie quotas');
+  const readable = accounts.filter((item) => item.ok);
+  if (!readable.length) throw new Error('No readable Codex 5-hour quota in magpie response');
+
+  const unknownCount = accounts.length - readable.length;
+  const poolRemaining = readable.reduce((sum, item) => sum + item.remaining, 0) / readable.length;
+  const used5h = Math.max(0, Math.min(100, Number((100 - poolRemaining).toPrecision(12))));
+
+  const futureResets = readable
+    .map((item) => item.reset5hAt)
+    .filter((ts) => Number.isFinite(ts) && ts * 1000 > now);
+  const pastResets = readable
+    .map((item) => item.reset5hAt)
+    .filter((ts) => Number.isFinite(ts) && ts * 1000 <= now);
+
+  let reset5hAt = null;
+  if (futureResets.length) reset5hAt = Math.min(...futureResets);
+  else if (pastResets.length) reset5hAt = Math.min(...pastResets);
+
+  const sortedIds = accounts.map((item) => item.id).sort();
+  const accountId = accounts.length === 1 ? accounts[0].id : `pool:${sortedIds.join(',')}`;
+
+  return {
+    checkedAt: now,
+    used5h,
+    window5hMins: 300,
+    reset5hAt,
+    accountId,
+    poolSize: accounts.length,
+    readableCount: readable.length,
+    unknownCount,
+    hasExpired: pastResets.length > 0,
+  };
+}
+
+export function remaining(snapshot) {
+  const raw = Math.max(0, Math.min(100, 100 - snapshot.used5h));
+  return Number(raw.toPrecision(12));
+}
+
+// Truncates (never rounds up) to at most 2 decimal places so reported remaining never overstates.
+export function formatPercent(value) {
+  const clamped = Math.max(0, Math.min(100, Number(value.toPrecision(12))));
+  const truncated = Math.floor(clamped * 100) / 100;
+  return String(truncated);
+}
+
+export function quotaLabel(left, minutes, lang = 'zh', poolSize = 1) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '';
+  const ratio = (left * 3) / minutes;
+  const softenCritical = poolSize >= 5 && (left * poolSize) / 100 >= 1;
+  if (lang === 'en') {
+    if (ratio <= 0.25) return softenCritical ? 'tight quota' : 'critical quota';
+    if (ratio <= 0.5) return 'tight quota';
+    if (left < 5) return '';
+    if (ratio >= 4) return 'ample quota';
+    if (ratio >= 2) return 'generous quota';
+    return '';
+  }
+  if (ratio <= 0.25) return softenCritical ? '额度紧张' : '极度紧张';
+  if (ratio <= 0.5) return '额度紧张';
+  if (left < 5) return '';
+  if (ratio >= 4) return '极度宽裕';
+  if (ratio >= 2) return '额度宽裕';
+  return '';
+}
+
+export function countdown(minutes, lang = 'zh') {
+  if (lang === 'en') {
+    if (minutes < 1) return '<1m';
+    const total = Math.ceil(minutes);
+    const hours = Math.floor(total / 60);
+    const mins = total % 60;
+    if (hours && mins) return `${hours}h ${mins}m`;
+    if (hours) return `${hours}h`;
+    return `${mins}m`;
+  }
+  if (minutes < 1) return '不到1分钟后';
+  const total = Math.ceil(minutes);
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  return `${hours ? `${hours}小时` : ''}${mins ? `${mins}分钟` : ''}后`;
+}
+
+export function formatContext(left, minutes, label, lang = 'zh', snapshot = null) {
+  const pct = formatPercent(left);
+  const poolSize = Number.isInteger(snapshot?.poolSize) ? snapshot.poolSize : 1;
+  const unknownCount = Number.isInteger(snapshot?.unknownCount) ? snapshot.unknownCount : 0;
+
+  if (lang === 'en') {
+    const scope = poolSize > 1
+      ? unknownCount > 0
+        ? ` (${poolSize} accounts, ${unknownCount} unknown)`
+        : ` (${poolSize} accounts)`
+      : '';
+    const pctLabel = unknownCount > 0 ? '5h known remaining' : '5h quota remaining';
+    if (minutes === null && left === 100 && unknownCount === 0) {
+      const startText = poolSize > 1 ? 'windows start on first request' : 'window starts on first request';
+      return `Codex ${pctLabel} ${pct}%${scope} | ${startText}`;
+    }
+    const resetWord = poolSize > 1 ? 'next reset in' : 'resets in';
+    const base = `Codex ${pctLabel} ${pct}%${scope} | ${resetWord} ${countdown(minutes, 'en')}`;
+    return label ? `${base} | ${label}` : base;
+  }
+
+  const scope = poolSize > 1
+    ? unknownCount > 0
+      ? `（${poolSize}个号中${unknownCount}个未知）`
+      : `（${poolSize}个号合计）`
+    : '';
+  const pctLabel = unknownCount > 0 ? '5小时已知剩余' : '5小时额度剩余';
+  if (minutes === null && left === 100 && unknownCount === 0) {
+    return `${pctLabel} ${pct}%${scope}｜新窗口待触发`;
+  }
+  const resetWord = poolSize > 1 ? '最早' : '';
+  const base = `${pctLabel} ${pct}%${scope}｜${resetWord}${countdown(minutes, 'zh')}重置`;
+  return label ? `${base}｜${label}` : base;
+}
+
+export function formatSnapshotLine(snapshot, lang = 'zh', now = Date.now()) {
+  const left = remaining(snapshot);
+  const idleFullWindow = snapshot.reset5hAt == null && left === 100 && !(snapshot.unknownCount > 0);
+  if (idleFullWindow) {
+    return {
+      text: formatContext(left, null, '', lang, snapshot),
+      left,
+      label: '',
+      reset5hAt: null,
+    };
+  }
+  const minutes = snapshot.reset5hAt != null ? (snapshot.reset5hAt * 1000 - now) / 60000 : NaN;
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+  const labelPoolSize = Number.isInteger(snapshot.readableCount)
+    ? snapshot.readableCount
+    : Number.isInteger(snapshot.poolSize)
+      ? snapshot.poolSize
+      : 1;
+  const label = quotaLabel(left, minutes, lang, labelPoolSize);
+  return {
+    text: formatContext(left, minutes, label, lang, snapshot),
+    left,
+    label,
+    reset5hAt: snapshot.reset5hAt,
+  };
+}
+
+export function shouldRemind(previous, left, label, reset5hAt, accountId, now = Date.now(), maxIntervalMs = REMIND_MAX_INTERVAL_MS) {
+  if (!previous || previous.remaining == null) return true;
+  if (previous.label !== label || previous.reset5hAt !== reset5hAt) return true;
+  if (accountId && previous.accountId && previous.accountId !== accountId) return true;
+  if (now - previous.lastRemindedAt >= maxIntervalMs) return true;
+  const threshold = left < 20 ? 1 : left < 50 ? 3 : 5;
+  return Math.abs(left - previous.remaining) >= threshold;
+}
+
+function pruneSessions(now) {
+  if (sessionState.size <= SESSION_MAX_ENTRIES) return;
+  for (const [key, entry] of sessionState.entries()) {
+    if (!entry || now - entry.lastRemindedAt > SESSION_MAX_AGE_MS) {
+      sessionState.delete(key);
+    }
+  }
+  while (sessionState.size > SESSION_MAX_ENTRIES) {
+    const oldestKey = sessionState.keys().next().value;
+    if (oldestKey === undefined) break;
+    sessionState.delete(oldestKey);
+  }
+}
+
+function makeSessionKey(ctx) {
+  const agent = String(ctx?.caller?.agent || ctx?.agent || 'unknown').trim().toLowerCase();
+  const session = String(ctx?.session || '').trim();
+  const cwd = String(ctx?.cwd || '').trim();
+  if (session) return `${agent}:${session}`;
+  if (cwd) return `${agent}:cwd:${cwd}`;
+  return `${agent}:default`;
+}
+
+export function isExplicitCodexModel(model) {
+  const raw = String(model || '').trim().toLowerCase();
+  if (!raw) return false;
+  return raw.startsWith('codex/') || raw.startsWith('openai-codex/');
+}
+
+function buildHeaders(options = {}) {
+  const headers = {};
+  if (typeof options.apiKey === 'string' && options.apiKey.trim()) {
+    headers.Authorization = `Bearer ${options.apiKey.trim()}`;
+  }
+  return headers;
+}
+
+function combineSignal(parentSignal, timeoutMs) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!parentSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([parentSignal, timeoutSignal]);
+  }
+  return timeoutSignal;
+}
+
+export async function isCodexModel(model, baseUrl, options = {}, deps = {}) {
+  const raw = String(model || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (isExplicitCodexModel(raw)) return true;
+
+  // For models with another explicit provider prefix (e.g. deepseek/, workbuddy/, auto/), skip immediately.
+  if (raw.includes('/')) {
+    const cached = modelsCache.get(baseUrl);
+    if (cached && cached.codexIds.has(raw)) return true;
+    const now = (deps.now || Date.now)();
+    if (cached && now - cached.fetchedAt < MODELS_CACHE_TTL_MS) return false;
+  }
+
+  const now = (deps.now || Date.now)();
+  const cached = modelsCache.get(baseUrl);
+  if (cached && now - cached.fetchedAt < MODELS_CACHE_TTL_MS) {
+    return cached.codexIds.has(raw);
+  }
+
+  const fetchImpl = deps.fetch || fetch;
+  try {
+    const res = await fetchImpl(`${baseUrl}/v1/models`, {
+      headers: buildHeaders(options),
+      signal: combineSignal(deps.signal, FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return false;
+    const payload = await res.json();
+    const list = Array.isArray(payload?.data) ? payload.data : [];
+    const codexIds = new Set();
+    for (const item of list) {
+      const ownedBy = String(item?.owned_by || '').trim().toLowerCase();
+      if (ownedBy === 'codex' && typeof item?.id === 'string') {
+        const id = item.id.trim().toLowerCase();
+        codexIds.add(id);
+        const slug = id.split('/').pop();
+        if (slug) codexIds.add(slug);
+      }
+    }
+    modelsCache.set(baseUrl, { fetchedAt: now, codexIds });
+    return codexIds.has(raw);
+  } catch {
+    return false;
+  }
+}
+
+export async function getCodexQuota(baseUrl, options = {}, deps = {}) {
+  const now = (deps.now || Date.now)();
+  const ttlMs = Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs >= 0
+    ? options.cacheTtlMs
+    : DEFAULT_QUOTA_CACHE_TTL_MS;
+  const cached = quotaCache.get(baseUrl);
+  if (cached && now - cached.fetchedAt < ttlMs && !cached.snapshot.hasExpired) {
+    return cached.snapshot;
+  }
+
+  const fetchImpl = deps.fetch || fetch;
+  const res = await fetchImpl(`${baseUrl}/v1/magpie/quotas?kept=1`, {
+    headers: buildHeaders(options),
+    signal: combineSignal(deps.signal, FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`magpie quota request failed (${res.status})`);
+  const payload = await res.json();
+  const snapshot = normalizeMagpieQuotas(payload, now);
+  quotaCache.set(baseUrl, { fetchedAt: now, snapshot });
+  return snapshot;
+}
+
+function appendTextToContent(content, noteText) {
+  if (typeof content === 'string') {
+    if (content.includes(MARKER_ZH_PREFIX) || content.includes(MARKER_EN_PREFIX)) return false;
+    return `${content}\n\n${noteText}`;
+  }
+  if (Array.isArray(content)) {
+    const already = content.some(
+      (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
+    );
+    if (already) return false;
+    content.push({ type: 'text', text: noteText });
+    return content;
+  }
+  return false;
+}
+
+function findLastIndex(list, predicate) {
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (predicate(list[i])) return i;
+  }
+  return -1;
+}
+
+// Appends the short quota note to the latest user turn (preserving system prompt prefix cache).
+// Never modifies model, stream, tools, or tool_choice.
+export function injectNote(body, protocol, noteText) {
+  if (!body || typeof body !== 'object') return false;
+  const proto = String(protocol || '').trim().toLowerCase();
+
+  if (proto === 'anthropic' || proto === 'chat') {
+    if (!Array.isArray(body.messages) || body.messages.length === 0) return false;
+    const idx = findLastIndex(body.messages, (msg) => msg && msg.role === 'user');
+    if (idx === -1) return false;
+    const msg = body.messages[idx];
+    const updated = appendTextToContent(msg.content, noteText);
+    if (updated === false) return false;
+    msg.content = updated;
+    return true;
+  }
+
+  if (proto === 'responses') {
+    if (typeof body.input === 'string') {
+      if (body.input.includes(MARKER_ZH_PREFIX) || body.input.includes(MARKER_EN_PREFIX)) return false;
+      body.input = `${body.input}\n\n${noteText}`;
+      return true;
+    }
+    if (!Array.isArray(body.input) || body.input.length === 0) return false;
+    const idx = findLastIndex(body.input, (item) => item && item.role === 'user');
+    if (idx === -1) return false;
+    const item = body.input[idx];
+    if (typeof item.content === 'string') {
+      if (item.content.includes(MARKER_ZH_PREFIX) || item.content.includes(MARKER_EN_PREFIX)) return false;
+      item.content = `${item.content}\n\n${noteText}`;
+      return true;
+    }
+    if (Array.isArray(item.content)) {
+      const already = item.content.some(
+        (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
+      );
+      if (already) return false;
+      item.content.push({ type: 'input_text', text: noteText });
+      return true;
+    }
+    return false;
+  }
+
+  if (proto === 'gemini') {
+    if (!Array.isArray(body.contents) || body.contents.length === 0) return false;
+    const idx = findLastIndex(body.contents, (item) => item && (item.role === 'user' || !item.role));
+    if (idx === -1) return false;
+    const item = body.contents[idx];
+    if (!Array.isArray(item.parts)) return false;
+    const already = item.parts.some(
+      (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
+    );
+    if (already) return false;
+    item.parts.push({ text: noteText });
+    return true;
+  }
+
+  return false;
+}
+
+export function resetInternalState() {
+  quotaCache.clear();
+  modelsCache.clear();
+  sessionState.clear();
+}
+
+function report(ctx, code, bytes = 0) {
+  if (typeof ctx?.report === 'function') {
+    try {
+      ctx.report(code, bytes);
+    } catch {
+      // ignore report failures
+    }
+  }
+}
+
+export async function onRequest(body, ctx, deps = {}) {
+  try {
+    const options = ctx?.options && typeof ctx.options === 'object' ? ctx.options : {};
+    const allowRemote = options.allowRemote === true;
+    const baseUrl = normalizeMagpieUrl(options.magpieUrl, allowRemote);
+    const model = ctx?.model || body?.model;
+
+    const matched = await isCodexModel(model, baseUrl, options, {
+      fetch: deps.fetch,
+      now: deps.now,
+      signal: ctx?.signal,
+    });
+    if (!matched) {
+      report(ctx, 'skipped', 0);
+      return undefined;
+    }
+
+    const now = (deps.now || Date.now)();
+    let snapshot;
+    try {
+      snapshot = await getCodexQuota(baseUrl, options, {
+        fetch: deps.fetch,
+        now: deps.now,
+        signal: ctx?.signal,
+      });
+    } catch {
+      report(ctx, 'unavailable', 0);
+      return undefined;
+    }
+
+    const lang = resolveLang(options);
+    const formatted = formatSnapshotLine(snapshot, lang, now);
+    if (!formatted) {
+      report(ctx, 'empty', 0);
+      return undefined;
+    }
+
+    const minIntervalMs = Number.isFinite(options.remindIntervalMs) && options.remindIntervalMs >= 0
+      ? options.remindIntervalMs
+      : REMIND_MAX_INTERVAL_MS;
+    const forceAlways = options.alwaysInject === true;
+    const sessionKey = makeSessionKey(ctx);
+    const previous = sessionState.get(sessionKey);
+
+    if (!forceAlways && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs)) {
+      report(ctx, 'skipped', 0);
+      return undefined;
+    }
+
+    const prefix = lang === 'en' ? MARKER_EN_PREFIX : MARKER_ZH_PREFIX;
+    const noteText = `${prefix}${formatted.text}`;
+    const injected = injectNote(body, ctx?.protocol, noteText);
+    if (!injected) {
+      report(ctx, 'invalid', 0);
+      return undefined;
+    }
+
+    sessionState.set(sessionKey, {
+      remaining: formatted.left,
+      label: formatted.label,
+      reset5hAt: formatted.reset5hAt,
+      accountId: snapshot.accountId,
+      lastRemindedAt: now,
+    });
+    pruneSessions(now);
+
+    const bytes = new TextEncoder().encode(noteText).byteLength;
+    report(ctx, 'ready', bytes);
+    return body;
+  } catch {
+    report(ctx, 'unavailable', 0);
+    return undefined;
+  }
+}
