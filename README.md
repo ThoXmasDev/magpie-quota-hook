@@ -2,9 +2,9 @@
 
 [简体中文](README.zh-CN.md)
 
-A lightweight **Magpie async gateway request hook** (`onRequest`) that gives **every agent calling Codex-sourced GPT models through Magpie** real-time awareness of your Codex 5-hour rolling quota, reset countdown, and exception-only slack/pressure labels.
+A lightweight **Magpie async gateway request hook** (`onRequest`) that gives **every agent calling Codex-sourced GPT models through Magpie** real-time awareness of your Codex 5-hour rolling quota, 7-day weekly quota, reset countdowns, and tight/ample warning labels.
 
-Whether you call `codex/gpt-6.3-astra` (or bare `gpt-6.3-astra` from Codex Desktop) through **DeepSeek Harness (DSH)**, **Claude Code**, **Antigravity**, **Hermes**, or **Codex**, this hook appends one short status line to the latest user turn when the quota changes meaningfully — keeping system prompts and upstream prefix caches untouched.
+Whether you call `codex/gpt-6.3-astra` (or bare `gpt-6.3-astra` from Codex Desktop) through **DSH**, **Claude Code**, **Antigravity**, **Hermes**, other agents, or **Codex** itself, this hook appends one short status line to the latest user turn when the quota changes meaningfully — keeping system prompts and upstream prefix caches untouched.
 
 > Looking for a standalone hook without Magpie (or for direct native Codex login only)? Use [`codex-quota-hook`](https://github.com/ThoXmasDev/codex-quota-hook) instead — it automatically yields when this plugin is enabled in Magpie.
 
@@ -18,6 +18,10 @@ Whether you call `codex/gpt-6.3-astra` (or bare `gpt-6.3-astra` from Codex Deskt
   - Single account: `Codex 5h quota remaining 68% | resets in 2h`
   - Multi-account: `Codex 5h quota remaining 99.5% (2 accounts) | next reset in 2h`
   - Partial unknown: `Codex 5h known remaining 60% (2 accounts, 1 unknown) | next reset in 2h`
+  - 7-day weekly quota (included on every fresh user turn; quiet when healthy, labeled when tight/critical or near reset with plenty left):
+    - Healthy: `... | 7d remaining 78% (next reset in 4d 20h)`
+    - Tight: `... | 7d remaining 28% (next reset in 4d 20h | tight weekly quota)`
+    - Ample: `... | 7d remaining 65% (next reset in 1d | ample weekly quota)`
 - **Large-pool softening (`>= 5` accounts)**: When 5 or more readable accounts share at least 1 full account's worth of remaining quota, `critical quota` softens to `tight quota`.
 - **Fresh user turns, cache-friendly**: Never modifies `system`, `model`, `stream`, `tools`, or `tool_choice`. Appends the status line on every new user message (so switching models or asking about quota on any turn always sees the live value) while skipping pure tool-result continuations to protect tool-chain prefix cache. Optional `throttle: true` restores session-level suppression.
 - **Privacy-first & fail-open**: Never stores emails or tokens. If Magpie's quota endpoint is unreachable or times out, the request continues unmodified.

@@ -4,6 +4,8 @@ import {
   normalizeMagpieQuotas,
   formatPercent,
   quotaLabel,
+  weeklyQuotaLabel,
+  countdown,
   formatSnapshotLine,
   isUserTurn,
   injectNote,
@@ -141,6 +143,82 @@ test('quotaLabel softens critical to tight when >= 5 accounts share >= 1 account
   assert.equal(quotaLabel(20, 250, 'en', 5), 'tight quota');
   // 5 * 19% = 95% (< 1 account worth) stays critical
   assert.equal(quotaLabel(19, 250, 'zh', 5), '极度紧张');
+});
+
+test('weeklyQuotaLabel and countdown handle tight, critical, softened, ample, and multi-day formats', () => {
+  assert.equal(countdown(6929, 'zh'), '4天19小时后');
+  assert.equal(countdown(6929, 'en'), '4d 19h');
+  assert.equal(countdown(2880, 'zh'), '2天后');
+  assert.equal(countdown(2880, 'en'), '2d');
+  assert.equal(countdown(120, 'zh'), '2小时后');
+
+  // Healthy (78% left, ~4.8d = 6912m left -> ratio ~1.14) -> silent label
+  assert.equal(weeklyQuotaLabel(78, 6912, 'zh', 2), '');
+  // Tight (30% left, 6912m left -> ratio ~0.44 <= 0.5)
+  assert.equal(weeklyQuotaLabel(30, 6912, 'zh', 1), '周额度紧张');
+  assert.equal(weeklyQuotaLabel(30, 6912, 'en', 1), 'tight weekly quota');
+  // Critical (10% left, 6912m left -> ratio ~0.15 <= 0.25)
+  assert.equal(weeklyQuotaLabel(10, 6912, 'zh', 1), '周额度极度紧张');
+  // Soften critical when >= 5 accounts share >= 1 account worth
+  assert.equal(weeklyQuotaLabel(20, 9000, 'zh', 5), '周额度紧张');
+  assert.equal(weeklyQuotaLabel(19, 9000, 'zh', 5), '周额度极度紧张');
+  // Ample (60% left with 1d = 1440m left -> ratio ~4.2 >= 4)
+  assert.equal(weeklyQuotaLabel(60, 1440, 'zh', 2), '周额度极度宽裕');
+  assert.equal(weeklyQuotaLabel(60, 1440, 'en', 2), 'ample weekly quota');
+  // Low balance guard: < 5% never labeled ample even minutes before reset
+  assert.equal(weeklyQuotaLabel(4, 30, 'zh', 1), '');
+});
+
+test('normalizeMagpieQuotas and formatSnapshotLine include 7-day weekly quota on every user turn', () => {
+  const reset7dHealthy = '2026-12-25T12:00:00+08:00'; // 4d 20h after NOW
+  const payloadHealthy = {
+    data: [
+      {
+        provider: 'codex',
+        kind: 'subscription',
+        pin: 'codex/aaa111',
+        windows: [
+          { name: '5 hours', remaining: 93, resetsAt: TWO_HOURS_LATER },
+          { name: '7 days', remaining: 73, resetsAt: reset7dHealthy },
+        ],
+      },
+      {
+        provider: 'codex',
+        kind: 'subscription',
+        pin: 'codex/bbb222',
+        windows: [
+          { name: '5 hours', remaining: 98, resetsAt: THREE_HOURS_LATER },
+          { name: '7 days', remaining: 83, resetsAt: reset7dHealthy },
+        ],
+      },
+    ],
+  };
+  const snap = normalizeMagpieQuotas(payloadHealthy, NOW);
+  assert.equal(snap.week.readableCount, 2);
+  assert.equal(snap.week.unknownCount, 0);
+  assert.equal(formatSnapshotLine(snap, 'zh', NOW).text, '5小时额度剩余 95.5%（2个号合计）｜最早2小时后重置｜额度宽裕｜周剩余 78%（最早4天20小时后重置）');
+  assert.equal(formatSnapshotLine(snap, 'en', NOW).text, 'Codex 5h quota remaining 95.5% (2 accounts) | next reset in 2h | generous quota | 7d remaining 78% (next reset in 4d 20h)');
+
+  // Tight weekly quota appends label
+  const payloadTight = structuredClone(payloadHealthy);
+  payloadTight.data[0].windows[1].remaining = 20;
+  payloadTight.data[1].windows[1].remaining = 36;
+  const snapTight = normalizeMagpieQuotas(payloadTight, NOW);
+  assert.match(formatSnapshotLine(snapTight, 'zh', NOW).text, /｜周剩余 28%（最早4天20小时后重置｜周额度紧张）$/);
+
+  // Ample weekly quota near reset appends label
+  const reset7dSoon = '2026-12-21T16:00:00+08:00'; // 1d after NOW
+  const payloadAmple = structuredClone(payloadHealthy);
+  payloadAmple.data[0].windows[1] = { name: '7 days', remaining: 60, resetsAt: reset7dSoon };
+  payloadAmple.data[1].windows[1] = { name: '7 days', remaining: 70, resetsAt: reset7dSoon };
+  const snapAmple = normalizeMagpieQuotas(payloadAmple, NOW);
+  assert.match(formatSnapshotLine(snapAmple, 'zh', NOW).text, /｜周剩余 65%（最早1天后重置｜周额度极度宽裕）$/);
+
+  // Partial unknown on 7d window
+  const payloadPartial = structuredClone(payloadHealthy);
+  payloadPartial.data[1].windows = [{ name: '5 hours', remaining: 98, resetsAt: THREE_HOURS_LATER }];
+  const snapPartial = normalizeMagpieQuotas(payloadPartial, NOW);
+  assert.match(formatSnapshotLine(snapPartial, 'zh', NOW).text, /｜周已知剩余 73%（2个号中1个未知｜最早4天20小时后重置）$/);
 });
 
 test('injectNote handles chat, anthropic, responses, and gemini protocols safely', () => {

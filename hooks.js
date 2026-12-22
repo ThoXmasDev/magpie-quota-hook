@@ -24,7 +24,7 @@ const FALLBACK_CODEX_BARE_MODELS = new Set([
 // In-memory state (resets on host reload; never writes credentials or emails to disk).
 const quotaCache = new Map(); // baseUrl -> { fetchedAt, snapshot }
 const modelsCache = new Map(); // baseUrl -> { fetchedAt, codexIds: Set<string>, nonCodexIds: Set<string> }
-const sessionState = new Map(); // sessionKey -> { remaining, label, reset5hAt, accountId, lastRemindedAt }
+const sessionState = new Map(); // sessionKey -> { remaining, label, reset5hAt, weekRemaining, weekLabel, reset7dAt, accountId, lastRemindedAt }
 
 function isLoopbackHost(hostname) {
   const host = String(hostname || '').trim().toLowerCase();
@@ -63,10 +63,53 @@ function isFiveHourWindow(win) {
   return name === '5 hours' || name === '5h' || /^5\s*(?:h|hour|hours)\b/.test(name);
 }
 
+function isSevenDayWindow(win) {
+  if (!win || typeof win !== 'object') return false;
+  if (win.text || win.balance != null) return false;
+  const name = String(win.name || '').trim().toLowerCase();
+  return name === '7 days' || name === '7d' || name === 'weekly' || name === 'week' || /^7\s*(?:d|day|days)\b/.test(name);
+}
+
+function parseWindowQuota(win) {
+  if (!win) return { ok: false, remaining: null, used: null, resetAt: null };
+  const resetAt = parseRfc3339EpochSec(win.resetsAt);
+  if (win.unlimited) {
+    return { ok: true, remaining: 100, used: 0, resetAt };
+  }
+  const rawRem = Number.isFinite(win.remaining)
+    ? win.remaining
+    : Number.isFinite(win.used)
+      ? 100 - win.used
+      : NaN;
+  if (!Number.isFinite(rawRem)) {
+    return { ok: false, remaining: null, used: null, resetAt: null };
+  }
+  const rem = Math.max(0, Math.min(100, Number(rawRem.toPrecision(12))));
+  return {
+    ok: true,
+    remaining: rem,
+    used: Number((100 - rem).toPrecision(12)),
+    resetAt,
+  };
+}
+
 // Produces an anonymous deterministic ID without keeping emails or raw usernames in memory.
 function anonymizeAccountId(entry, index) {
   if (typeof entry?.pin === 'string' && entry.pin.trim()) return entry.pin.trim();
   return `codex/acct-${index + 1}`;
+}
+
+function pickEarliestReset(readable, field, now) {
+  const futureResets = readable
+    .map((item) => item[field])
+    .filter((ts) => Number.isFinite(ts) && ts * 1000 > now);
+  const pastResets = readable
+    .map((item) => item[field])
+    .filter((ts) => Number.isFinite(ts) && ts * 1000 <= now);
+  let resetAt = null;
+  if (futureResets.length) resetAt = Math.min(...futureResets);
+  else if (pastResets.length) resetAt = Math.min(...pastResets);
+  return { resetAt, hasExpired: pastResets.length > 0 };
 }
 
 export function normalizeMagpieQuotas(payload, now = Date.now()) {
@@ -83,39 +126,23 @@ export function normalizeMagpieQuotas(payload, now = Date.now()) {
     codexIndex += 1;
 
     if (entry.error) {
-      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
+      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null, weekOk: false, weekRemaining: null, reset7dAt: null });
       continue;
     }
 
-    const win = Array.isArray(entry.windows) ? entry.windows.find(isFiveHourWindow) : null;
-    if (!win) {
-      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
-      continue;
-    }
+    const windows = Array.isArray(entry.windows) ? entry.windows : [];
+    const parsed5h = parseWindowQuota(windows.find(isFiveHourWindow));
+    const parsed7d = parseWindowQuota(windows.find(isSevenDayWindow));
 
-    const reset5hAt = parseRfc3339EpochSec(win.resetsAt);
-    if (win.unlimited) {
-      accounts.push({ id, ok: true, remaining: 100, used: 0, reset5hAt });
-      continue;
-    }
-
-    const rawRem = Number.isFinite(win.remaining)
-      ? win.remaining
-      : Number.isFinite(win.used)
-        ? 100 - win.used
-        : NaN;
-    if (!Number.isFinite(rawRem)) {
-      accounts.push({ id, ok: false, remaining: null, used: null, reset5hAt: null });
-      continue;
-    }
-
-    const rem = Math.max(0, Math.min(100, Number(rawRem.toPrecision(12))));
     accounts.push({
       id,
-      ok: true,
-      remaining: rem,
-      used: Number((100 - rem).toPrecision(12)),
-      reset5hAt,
+      ok: parsed5h.ok,
+      remaining: parsed5h.remaining,
+      used: parsed5h.used,
+      reset5hAt: parsed5h.resetAt,
+      weekOk: parsed7d.ok,
+      weekRemaining: parsed7d.remaining,
+      reset7dAt: parsed7d.resetAt,
     });
   }
 
@@ -126,17 +153,24 @@ export function normalizeMagpieQuotas(payload, now = Date.now()) {
   const unknownCount = accounts.length - readable.length;
   const poolRemaining = readable.reduce((sum, item) => sum + item.remaining, 0) / readable.length;
   const used5h = Math.max(0, Math.min(100, Number((100 - poolRemaining).toPrecision(12))));
+  const { resetAt: reset5hAt, hasExpired } = pickEarliestReset(readable, 'reset5hAt', now);
 
-  const futureResets = readable
-    .map((item) => item.reset5hAt)
-    .filter((ts) => Number.isFinite(ts) && ts * 1000 > now);
-  const pastResets = readable
-    .map((item) => item.reset5hAt)
-    .filter((ts) => Number.isFinite(ts) && ts * 1000 <= now);
-
-  let reset5hAt = null;
-  if (futureResets.length) reset5hAt = Math.min(...futureResets);
-  else if (pastResets.length) reset5hAt = Math.min(...pastResets);
+  const weekReadable = accounts.filter((item) => item.weekOk);
+  let week = null;
+  if (weekReadable.length > 0) {
+    const weekPoolRemaining = weekReadable.reduce((sum, item) => sum + item.weekRemaining, 0) / weekReadable.length;
+    const used7d = Math.max(0, Math.min(100, Number((100 - weekPoolRemaining).toPrecision(12))));
+    const { resetAt: reset7dAt, hasExpired: weekHasExpired } = pickEarliestReset(weekReadable, 'reset7dAt', now);
+    week = {
+      used7d,
+      window7dMins: 10080,
+      reset7dAt,
+      poolSize: accounts.length,
+      readableCount: weekReadable.length,
+      unknownCount: accounts.length - weekReadable.length,
+      hasExpired: weekHasExpired,
+    };
+  }
 
   const sortedIds = accounts.map((item) => item.id).sort();
   const accountId = accounts.length === 1 ? accounts[0].id : `pool:${sortedIds.join(',')}`;
@@ -150,12 +184,18 @@ export function normalizeMagpieQuotas(payload, now = Date.now()) {
     poolSize: accounts.length,
     readableCount: readable.length,
     unknownCount,
-    hasExpired: pastResets.length > 0,
+    hasExpired,
+    week,
   };
 }
 
 export function remaining(snapshot) {
   const raw = Math.max(0, Math.min(100, 100 - snapshot.used5h));
+  return Number(raw.toPrecision(12));
+}
+
+export function weekRemaining(week) {
+  const raw = Math.max(0, Math.min(100, 100 - week.used7d));
   return Number(raw.toPrecision(12));
 }
 
@@ -186,10 +226,34 @@ export function quotaLabel(left, minutes, lang = 'zh', poolSize = 1) {
   return '';
 }
 
+export function weeklyQuotaLabel(left, minutes, lang = 'zh', poolSize = 1) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '';
+  // Normalized remaining-ratio vs remaining time in a 7-day (10080-min) window.
+  const ratio = (left * 100.8) / minutes;
+  const softenCritical = poolSize >= 5 && (left * poolSize) / 100 >= 1;
+  if (lang === 'en') {
+    if (ratio <= 0.25) return softenCritical ? 'tight weekly quota' : 'critical weekly quota';
+    if (ratio <= 0.5) return 'tight weekly quota';
+    if (left < 5) return '';
+    if (ratio >= 4) return 'ample weekly quota';
+    return '';
+  }
+  if (ratio <= 0.25) return softenCritical ? '周额度紧张' : '周额度极度紧张';
+  if (ratio <= 0.5) return '周额度紧张';
+  if (left < 5) return '';
+  if (ratio >= 4) return '周额度极度宽裕';
+  return '';
+}
+
 export function countdown(minutes, lang = 'zh') {
   if (lang === 'en') {
     if (minutes < 1) return '<1m';
     const total = Math.ceil(minutes);
+    if (total >= 1440) {
+      const days = Math.floor(total / 1440);
+      const hours = Math.floor((total % 1440) / 60);
+      return hours ? `${days}d ${hours}h` : `${days}d`;
+    }
     const hours = Math.floor(total / 60);
     const mins = total % 60;
     if (hours && mins) return `${hours}h ${mins}m`;
@@ -198,6 +262,11 @@ export function countdown(minutes, lang = 'zh') {
   }
   if (minutes < 1) return '不到1分钟后';
   const total = Math.ceil(minutes);
+  if (total >= 1440) {
+    const days = Math.floor(total / 1440);
+    const hours = Math.floor((total % 1440) / 60);
+    return `${days}天${hours ? `${hours}小时` : ''}后`;
+  }
   const hours = Math.floor(total / 60);
   const mins = total % 60;
   return `${hours ? `${hours}小时` : ''}${mins ? `${mins}分钟` : ''}后`;
@@ -238,15 +307,61 @@ export function formatContext(left, minutes, label, lang = 'zh', snapshot = null
   return label ? `${base}｜${label}` : base;
 }
 
+function formatWeekSegment(week, lang = 'zh', now = Date.now()) {
+  if (!week) return null;
+  const left = weekRemaining(week);
+  const pct = formatPercent(left);
+  const poolSize = Number.isInteger(week.poolSize) ? week.poolSize : 1;
+  const unknownCount = Number.isInteger(week.unknownCount) ? week.unknownCount : 0;
+  const labelPoolSize = Number.isInteger(week.readableCount) ? week.readableCount : poolSize;
+
+  const idleFullWindow = week.reset7dAt == null && left === 100 && unknownCount === 0;
+  if (idleFullWindow) {
+    if (lang === 'en') {
+      const startText = poolSize > 1 ? 'windows start on first request' : 'starts on first request';
+      return { text: `7d remaining ${pct}% (${startText})`, left, label: '', reset7dAt: null };
+    }
+    return { text: `周剩余 ${pct}%（新窗口待触发）`, left, label: '', reset7dAt: null };
+  }
+
+  const minutes = week.reset7dAt != null ? (week.reset7dAt * 1000 - now) / 60000 : NaN;
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+
+  const label = weeklyQuotaLabel(left, minutes, lang, labelPoolSize);
+  if (lang === 'en') {
+    const pctLabel = unknownCount > 0 ? '7d known remaining' : '7d remaining';
+    const resetWord = poolSize > 1 ? 'next reset in' : 'resets in';
+    const parts = [];
+    if (poolSize > 1 && unknownCount > 0) parts.push(`${poolSize} accounts, ${unknownCount} unknown`);
+    parts.push(`${resetWord} ${countdown(minutes, 'en')}`);
+    if (label) parts.push(label);
+    return { text: `${pctLabel} ${pct}% (${parts.join(' | ')})`, left, label, reset7dAt: week.reset7dAt };
+  }
+
+  const pctLabel = unknownCount > 0 ? '周已知剩余' : '周剩余';
+  const resetWord = poolSize > 1 ? '最早' : '';
+  const parts = [];
+  if (poolSize > 1 && unknownCount > 0) parts.push(`${poolSize}个号中${unknownCount}个未知`);
+  parts.push(`${resetWord}${countdown(minutes, 'zh')}重置`);
+  if (label) parts.push(label);
+  return { text: `${pctLabel} ${pct}%（${parts.join('｜')}）`, left, label, reset7dAt: week.reset7dAt };
+}
+
 export function formatSnapshotLine(snapshot, lang = 'zh', now = Date.now()) {
   const left = remaining(snapshot);
+  const weekPart = formatWeekSegment(snapshot.week, lang, now);
   const idleFullWindow = snapshot.reset5hAt == null && left === 100 && !(snapshot.unknownCount > 0);
   if (idleFullWindow) {
+    const baseText = formatContext(left, null, '', lang, snapshot);
+    const sep = lang === 'en' ? ' | ' : '｜';
     return {
-      text: formatContext(left, null, '', lang, snapshot),
+      text: weekPart ? `${baseText}${sep}${weekPart.text}` : baseText,
       left,
       label: '',
       reset5hAt: null,
+      weekLeft: weekPart ? weekPart.left : null,
+      weekLabel: weekPart ? weekPart.label : '',
+      reset7dAt: weekPart ? weekPart.reset7dAt : null,
     };
   }
   const minutes = snapshot.reset5hAt != null ? (snapshot.reset5hAt * 1000 - now) / 60000 : NaN;
@@ -257,21 +372,34 @@ export function formatSnapshotLine(snapshot, lang = 'zh', now = Date.now()) {
       ? snapshot.poolSize
       : 1;
   const label = quotaLabel(left, minutes, lang, labelPoolSize);
+  const baseText = formatContext(left, minutes, label, lang, snapshot);
+  const sep = lang === 'en' ? ' | ' : '｜';
   return {
-    text: formatContext(left, minutes, label, lang, snapshot),
+    text: weekPart ? `${baseText}${sep}${weekPart.text}` : baseText,
     left,
     label,
     reset5hAt: snapshot.reset5hAt,
+    weekLeft: weekPart ? weekPart.left : null,
+    weekLabel: weekPart ? weekPart.label : '',
+    reset7dAt: weekPart ? weekPart.reset7dAt : null,
   };
 }
 
-export function shouldRemind(previous, left, label, reset5hAt, accountId, now = Date.now(), maxIntervalMs = REMIND_MAX_INTERVAL_MS) {
+export function shouldRemind(previous, left, label, reset5hAt, accountId, now = Date.now(), maxIntervalMs = REMIND_MAX_INTERVAL_MS, week = null) {
   if (!previous || previous.remaining == null) return true;
   if (previous.label !== label || previous.reset5hAt !== reset5hAt) return true;
   if (accountId && previous.accountId && previous.accountId !== accountId) return true;
   if (now - previous.lastRemindedAt >= maxIntervalMs) return true;
   const threshold = left < 20 ? 1 : left < 50 ? 3 : 5;
-  return Math.abs(left - previous.remaining) >= threshold;
+  if (Math.abs(left - previous.remaining) >= threshold) return true;
+
+  if (week && week.left != null) {
+    if (previous.weekRemaining == null) return true;
+    if (previous.weekLabel !== week.label || previous.reset7dAt !== week.reset7dAt) return true;
+    const weekThreshold = week.left < 20 ? 1 : week.left < 50 ? 3 : 5;
+    if (Math.abs(week.left - previous.weekRemaining) >= weekThreshold) return true;
+  }
+  return false;
 }
 
 function pruneSessions(now) {
@@ -377,7 +505,7 @@ export async function getCodexQuota(baseUrl, options = {}, deps = {}) {
     ? options.cacheTtlMs
     : DEFAULT_QUOTA_CACHE_TTL_MS;
   const cached = quotaCache.get(baseUrl);
-  if (cached && now - cached.fetchedAt < ttlMs && !cached.snapshot.hasExpired) {
+  if (cached && now - cached.fetchedAt < ttlMs && !cached.snapshot.hasExpired && !cached.snapshot.week?.hasExpired) {
     return cached.snapshot;
   }
 
@@ -583,8 +711,11 @@ export async function onRequest(body, ctx, deps = {}) {
     const minIntervalMs = Number.isFinite(options.remindIntervalMs) && options.remindIntervalMs >= 0
       ? options.remindIntervalMs
       : REMIND_MAX_INTERVAL_MS;
+    const weekState = formatted.weekLeft != null
+      ? { left: formatted.weekLeft, label: formatted.weekLabel, reset7dAt: formatted.reset7dAt }
+      : null;
 
-    if (!forceAlways && useThrottle && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs)) {
+    if (!forceAlways && useThrottle && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs, weekState)) {
       report(ctx, 'skipped', 0);
       return undefined;
     }
@@ -601,6 +732,9 @@ export async function onRequest(body, ctx, deps = {}) {
       remaining: formatted.left,
       label: formatted.label,
       reset5hAt: formatted.reset5hAt,
+      weekRemaining: formatted.weekLeft,
+      weekLabel: formatted.weekLabel,
+      reset7dAt: formatted.reset7dAt,
       accountId: snapshot.accountId,
       lastRemindedAt: now,
     });
