@@ -1,6 +1,6 @@
 {
   "name": "magpie-quota-hook",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Magpie async gateway hook that injects Codex 5-hour and 7-day weekly quota awareness into requests routed to Codex subscription models across every connected agent.",
   "author": "ThoXmas",
   "license": "MIT",

@@ -328,7 +328,66 @@ test('onRequest resolves bare model id via /v1/models and injects on every user 
   assert.equal(afterInterval.reports[0].code, 'ready');
 });
 
-test('isUserTurn and onRequest skip pure tool-result continuations unless alwaysInject is true', async () => {
+test('injectNote tail-appends on pure tool-result continuations without mutating earlier messages', () => {
+  // Chat: leaves old user + tool untouched, pushes trailing user message
+  const chatTool = {
+    messages: [
+      { role: 'user', content: 'check files' },
+      { role: 'assistant', tool_calls: [{ id: 'c1' }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'file contents' },
+    ],
+  };
+  assert.equal(injectNote(chatTool, 'chat', '[Codex额度] ok'), true);
+  assert.equal(chatTool.messages[0].content, 'check files');
+  assert.equal(chatTool.messages[2].content, 'file contents');
+  assert.deepEqual(chatTool.messages[3], { role: 'user', content: '[Codex额度] ok' });
+  assert.equal(injectNote(chatTool, 'chat', '[Codex额度] dup'), false);
+
+  // Anthropic: keeps tool_result first and appends text block at end of trailing user message
+  const anthropicTool = {
+    messages: [
+      { role: 'user', content: 'old question' },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'res' }] },
+    ],
+  };
+  assert.equal(injectNote(anthropicTool, 'anthropic', '[Codex额度] ok'), true);
+  assert.equal(anthropicTool.messages[0].content, 'old question');
+  assert.deepEqual(anthropicTool.messages[1].content, [
+    { type: 'tool_result', tool_use_id: 't1', content: 'res' },
+    { type: 'text', text: '[Codex额度] ok' },
+  ]);
+  assert.equal(injectNote(anthropicTool, 'anthropic', '[Codex额度] dup'), false);
+
+  // Responses: leaves old user + function_call_output untouched, pushes trailing user item
+  const responsesTool = {
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'run' }] },
+      { type: 'function_call_output', call_id: 'c1', output: 'done' },
+    ],
+  };
+  assert.equal(injectNote(responsesTool, 'responses', '[Codex额度] ok'), true);
+  assert.equal(responsesTool.input[0].content.length, 1);
+  assert.equal(responsesTool.input[1].output, 'done');
+  assert.deepEqual(responsesTool.input[2], { role: 'user', content: [{ type: 'input_text', text: '[Codex额度] ok' }] });
+  assert.equal(injectNote(responsesTool, 'responses', '[Codex额度] dup'), false);
+
+  // Gemini: keeps functionResponse first and appends text part
+  const geminiTool = {
+    contents: [
+      { role: 'user', parts: [{ text: 'old' }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'fn', response: { ok: true } } }] },
+    ],
+  };
+  assert.equal(injectNote(geminiTool, 'gemini', '[Codex额度] ok'), true);
+  assert.equal(geminiTool.contents[0].parts.length, 1);
+  assert.deepEqual(geminiTool.contents[1].parts, [
+    { functionResponse: { name: 'fn', response: { ok: true } } },
+    { text: '[Codex额度] ok' },
+  ]);
+  assert.equal(injectNote(geminiTool, 'gemini', '[Codex额度] dup'), false);
+});
+
+test('isUserTurn and onRequest tail-append on pure tool-result continuations only when quota changes or interval elapses', async () => {
   // Protocol checks
   assert.equal(isUserTurn({ messages: [{ role: 'user', content: 'hi' }, { role: 'tool', content: 'ok' }] }, 'chat'), false);
   assert.equal(isUserTurn({ messages: [{ role: 'user', content: 'hi' }] }, 'chat'), true);
@@ -362,19 +421,39 @@ test('isUserTurn and onRequest skip pure tool-result continuations unless always
       { type: 'function_call_output', call_id: 'c1', output: 'done' },
     ],
   };
+  // First seen on a tool continuation -> tail-appends without mutating input[0]
+  const firstTool = makeCtx({ protocol: 'responses', model: 'codex/gpt-6.3-astra', session: 't-1' });
+  const outFirst = await onRequest(structuredClone(toolBody), firstTool.ctx, { fetch: mock.fetchImpl, now: () => NOW });
+  assert.ok(outFirst);
+  assert.equal(outFirst.input[0].content.length, 1);
+  assert.equal(outFirst.input[1].output, 'done');
+  assert.equal(outFirst.input[2].role, 'user');
+  assert.match(outFirst.input[2].content[0].text, /\[Codex额度\] 5小时额度剩余 82%/);
+  assert.equal(firstTool.reports[0].code, 'ready');
+
+  // Unchanged quota 1 min later on tool continuation -> skipped to avoid noise
   const skipped = makeCtx({ protocol: 'responses', model: 'codex/gpt-6.3-astra', session: 't-1' });
-  const outSkip = await onRequest(toolBody, skipped.ctx, { fetch: mock.fetchImpl, now: () => NOW });
+  const outSkip = await onRequest(structuredClone(toolBody), skipped.ctx, { fetch: mock.fetchImpl, now: () => NOW + 60_000 });
   assert.equal(outSkip, undefined);
   assert.deepEqual(skipped.reports, [{ code: 'skipped', bytes: 0 }]);
 
+  // After 10 min interval elapses -> tail-appends again
+  const afterInterval = makeCtx({ protocol: 'responses', model: 'codex/gpt-6.3-astra', session: 't-1' });
+  const outAfter = await onRequest(structuredClone(toolBody), afterInterval.ctx, { fetch: mock.fetchImpl, now: () => NOW + 11 * 60_000 });
+  assert.ok(outAfter);
+  assert.equal(outAfter.input.length, 3);
+  assert.equal(afterInterval.reports[0].code, 'ready');
+
+  // alwaysInject: true bypasses throttle on tool continuations
   const forced = makeCtx({
     protocol: 'responses',
     model: 'codex/gpt-6.3-astra',
     session: 't-1',
     options: { lang: 'zh', magpieUrl: 'http://127.0.0.1:3425', alwaysInject: true },
   });
-  const outForce = await onRequest(structuredClone(toolBody), forced.ctx, { fetch: mock.fetchImpl, now: () => NOW });
+  const outForce = await onRequest(structuredClone(toolBody), forced.ctx, { fetch: mock.fetchImpl, now: () => NOW + 12 * 60_000 });
   assert.ok(outForce);
+  assert.equal(outForce.input.length, 3);
   assert.equal(forced.reports[0].code, 'ready');
 });
 

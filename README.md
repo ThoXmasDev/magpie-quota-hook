@@ -23,7 +23,9 @@ Whether you call `codex/gpt-6.3-astra` (or bare `gpt-6.3-astra` from Codex Deskt
     - Tight: `... | 7d remaining 28% (next reset in 4d 20h | tight weekly quota)`
     - Ample: `... | 7d remaining 65% (next reset in 1d | ample weekly quota)`
 - **Large-pool softening (`>= 5` accounts)**: When 5 or more readable accounts share at least 1 full account's worth of remaining quota, `critical quota` softens to `tight quota`.
-- **Fresh user turns, cache-friendly**: Never modifies `system`, `model`, `stream`, `tools`, or `tool_choice`. Appends the status line on every new user message (so switching models or asking about quota on any turn always sees the live value) while skipping pure tool-result continuations to protect tool-chain prefix cache. Optional `throttle: true` restores session-level suppression.
+- **Fresh user turns + cache-safe tool-continuation tail append**: Never modifies `system`, `model`, `stream`, `tools`, `tool_choice`, or any earlier `user` message in history.
+  - On fresh user turns, appends the status line to the trailing `user` message every time (set `throttle: true` to suppress unchanged repeats).
+  - On pure tool-result continuations, appends a trailing `user` status note right after the latest tool output **only** when quota changes meaningfully (5% / 3% / 1% delta), a label/reset point changes, or `remindIntervalMs` (10 min) has elapsed — keeping earlier `tool_result` blocks and prefix caches intact.
 - **Privacy-first & fail-open**: Never stores emails or tokens. If Magpie's quota endpoint is unreachable or times out, the request continues unmodified.
 
 ## Install
@@ -65,7 +67,7 @@ magpie plugin options magpie-quota-hook '{"lang":"en","magpieUrl":"http://127.0.
 | `cacheTtlMs` | `20000` | In-memory quota cache TTL in milliseconds. |
 | `throttle` | `false` | Optional: suppress repeated reminders on unchanged user turns (5% / 3% / 1% delta, label/reset change, or `remindIntervalMs`). |
 | `remindIntervalMs` | `600000` | Max interval between reminders when `throttle: true` (10 min). |
-| `alwaysInject` | `false` | Inject even on pure tool-result continuations (and bypass `throttle`). |
+| `alwaysInject` | `false` | Bypass throttling and tail-append even on every pure tool-result continuation. |
 | `gatewayTimeoutMs` | `1000` | Magpie hook timeout budget (100–30000 ms). |
 
 ## Testing

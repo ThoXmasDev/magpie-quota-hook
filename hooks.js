@@ -545,7 +545,6 @@ function findLastIndex(list, predicate) {
 }
 
 // Returns true when the request ends with a fresh user turn (not a pure tool-result continuation).
-// Injecting on a fresh user message never invalidates cached history or ongoing tool-call chains.
 export function isUserTurn(body, protocol) {
   if (!body || typeof body !== 'object') return false;
   const proto = String(protocol || '').trim().toLowerCase();
@@ -585,20 +584,38 @@ export function isUserTurn(body, protocol) {
   return false;
 }
 
-// Appends the short quota note to the latest user turn (preserving system prompt prefix cache).
+// Appends the short quota note at the very tail of the request so earlier history and
+// tool-result prefix caches stay intact. On fresh user turns, appends to the trailing user
+// message; on pure tool-result continuations, appends after the latest tool output without
+// mutating any earlier user message.
 // Never modifies model, stream, tools, or tool_choice.
 export function injectNote(body, protocol, noteText) {
   if (!body || typeof body !== 'object') return false;
   const proto = String(protocol || '').trim().toLowerCase();
 
-  if (proto === 'anthropic' || proto === 'chat') {
+  if (proto === 'chat') {
     if (!Array.isArray(body.messages) || body.messages.length === 0) return false;
-    const idx = findLastIndex(body.messages, (msg) => msg && msg.role === 'user');
-    if (idx === -1) return false;
-    const msg = body.messages[idx];
-    const updated = appendTextToContent(msg.content, noteText);
-    if (updated === false) return false;
-    msg.content = updated;
+    const last = body.messages[body.messages.length - 1];
+    if (last && last.role === 'user') {
+      const updated = appendTextToContent(last.content, noteText);
+      if (updated === false) return false;
+      last.content = updated;
+      return true;
+    }
+    body.messages.push({ role: 'user', content: noteText });
+    return true;
+  }
+
+  if (proto === 'anthropic') {
+    if (!Array.isArray(body.messages) || body.messages.length === 0) return false;
+    const last = body.messages[body.messages.length - 1];
+    if (last && last.role === 'user') {
+      const updated = appendTextToContent(last.content, noteText);
+      if (updated === false) return false;
+      last.content = updated;
+      return true;
+    }
+    body.messages.push({ role: 'user', content: [{ type: 'text', text: noteText }] });
     return true;
   }
 
@@ -609,36 +626,39 @@ export function injectNote(body, protocol, noteText) {
       return true;
     }
     if (!Array.isArray(body.input) || body.input.length === 0) return false;
-    const idx = findLastIndex(body.input, (item) => item && item.role === 'user');
-    if (idx === -1) return false;
-    const item = body.input[idx];
-    if (typeof item.content === 'string') {
-      if (item.content.includes(MARKER_ZH_PREFIX) || item.content.includes(MARKER_EN_PREFIX)) return false;
-      item.content = `${item.content}\n\n${noteText}`;
-      return true;
+    const last = body.input[body.input.length - 1];
+    if (last && last.role === 'user') {
+      if (typeof last.content === 'string') {
+        if (last.content.includes(MARKER_ZH_PREFIX) || last.content.includes(MARKER_EN_PREFIX)) return false;
+        last.content = `${last.content}\n\n${noteText}`;
+        return true;
+      }
+      if (Array.isArray(last.content)) {
+        const already = last.content.some(
+          (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
+        );
+        if (already) return false;
+        last.content.push({ type: 'input_text', text: noteText });
+        return true;
+      }
+      return false;
     }
-    if (Array.isArray(item.content)) {
-      const already = item.content.some(
-        (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
-      );
-      if (already) return false;
-      item.content.push({ type: 'input_text', text: noteText });
-      return true;
-    }
-    return false;
+    body.input.push({ role: 'user', content: [{ type: 'input_text', text: noteText }] });
+    return true;
   }
 
   if (proto === 'gemini') {
     if (!Array.isArray(body.contents) || body.contents.length === 0) return false;
-    const idx = findLastIndex(body.contents, (item) => item && (item.role === 'user' || !item.role));
-    if (idx === -1) return false;
-    const item = body.contents[idx];
-    if (!Array.isArray(item.parts)) return false;
-    const already = item.parts.some(
-      (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
-    );
-    if (already) return false;
-    item.parts.push({ text: noteText });
+    const last = body.contents[body.contents.length - 1];
+    if (last && (last.role === 'user' || !last.role) && Array.isArray(last.parts)) {
+      const already = last.parts.some(
+        (part) => part && typeof part.text === 'string' && (part.text.includes(MARKER_ZH_PREFIX) || part.text.includes(MARKER_EN_PREFIX)),
+      );
+      if (already) return false;
+      last.parts.push({ text: noteText });
+      return true;
+    }
+    body.contents.push({ role: 'user', parts: [{ text: noteText }] });
     return true;
   }
 
@@ -700,11 +720,6 @@ export async function onRequest(body, ctx, deps = {}) {
 
     const forceAlways = options.alwaysInject === true;
     const userTurn = isUserTurn(body, ctx?.protocol);
-    if (!forceAlways && !userTurn) {
-      report(ctx, 'skipped', 0);
-      return undefined;
-    }
-
     const sessionKey = makeSessionKey(ctx);
     const previous = sessionState.get(sessionKey);
     const useThrottle = options.throttle === true;
@@ -715,7 +730,11 @@ export async function onRequest(body, ctx, deps = {}) {
       ? { left: formatted.weekLeft, label: formatted.weekLabel, reset7dAt: formatted.reset7dAt }
       : null;
 
-    if (!forceAlways && useThrottle && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs, weekState)) {
+    // Fresh user turns inject every time (unless throttle: true).
+    // Pure tool-result continuations tail-append only on meaningful quota/label/reset changes
+    // or once per remindIntervalMs so long tool loops stay quiet while keeping prefix cache intact.
+    const shouldCheckThrottle = !userTurn || useThrottle;
+    if (!forceAlways && shouldCheckThrottle && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs, weekState)) {
       report(ctx, 'skipped', 0);
       return undefined;
     }
