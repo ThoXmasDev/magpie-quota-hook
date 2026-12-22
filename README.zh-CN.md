@@ -1,4 +1,4 @@
-# magpie-quota-hook
+# <img src="icon.svg" width="32" height="32" align="absmiddle" alt="magpie-quota-hook 图标" /> magpie-quota-hook
 
 [English](README.md)
 
