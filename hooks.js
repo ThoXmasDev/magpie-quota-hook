@@ -12,9 +12,18 @@ const FETCH_TIMEOUT_MS = 800;
 const MARKER_ZH_PREFIX = '[Codex额度] ';
 const MARKER_EN_PREFIX = '[CodexQuota] ';
 
+// Bare model names known to come from Codex Desktop's catalog even when omitted from /v1/models.
+// Only used when the request has no provider prefix and /v1/models does not assign the name elsewhere.
+const FALLBACK_CODEX_BARE_MODELS = new Set([
+  'codex-auto-review',
+  'gpt-reserve',
+  'gpt-5.6-sol',
+  'gpt-5.6-terra',
+]);
+
 // In-memory state (resets on host reload; never writes credentials or emails to disk).
 const quotaCache = new Map(); // baseUrl -> { fetchedAt, snapshot }
-const modelsCache = new Map(); // baseUrl -> { fetchedAt, codexIds: Set<string> }
+const modelsCache = new Map(); // baseUrl -> { fetchedAt, codexIds: Set<string>, nonCodexIds: Set<string> }
 const sessionState = new Map(); // sessionKey -> { remaining, label, reset5hAt, accountId, lastRemindedAt }
 
 function isLoopbackHost(hostname) {
@@ -311,23 +320,23 @@ function combineSignal(parentSignal, timeoutMs) {
   return timeoutSignal;
 }
 
+function matchCachedModel(raw, cached) {
+  if (cached.codexIds.has(raw)) return true;
+  if (!raw.includes('/') && !cached.nonCodexIds.has(raw) && FALLBACK_CODEX_BARE_MODELS.has(raw)) {
+    return true;
+  }
+  return false;
+}
+
 export async function isCodexModel(model, baseUrl, options = {}, deps = {}) {
   const raw = String(model || '').trim().toLowerCase();
   if (!raw) return false;
   if (isExplicitCodexModel(raw)) return true;
 
-  // For models with another explicit provider prefix (e.g. deepseek/, workbuddy/, auto/), skip immediately.
-  if (raw.includes('/')) {
-    const cached = modelsCache.get(baseUrl);
-    if (cached && cached.codexIds.has(raw)) return true;
-    const now = (deps.now || Date.now)();
-    if (cached && now - cached.fetchedAt < MODELS_CACHE_TTL_MS) return false;
-  }
-
   const now = (deps.now || Date.now)();
   const cached = modelsCache.get(baseUrl);
   if (cached && now - cached.fetchedAt < MODELS_CACHE_TTL_MS) {
-    return cached.codexIds.has(raw);
+    return matchCachedModel(raw, cached);
   }
 
   const fetchImpl = deps.fetch || fetch;
@@ -340,17 +349,23 @@ export async function isCodexModel(model, baseUrl, options = {}, deps = {}) {
     const payload = await res.json();
     const list = Array.isArray(payload?.data) ? payload.data : [];
     const codexIds = new Set();
+    const nonCodexIds = new Set();
     for (const item of list) {
+      if (typeof item?.id !== 'string') continue;
       const ownedBy = String(item?.owned_by || '').trim().toLowerCase();
-      if (ownedBy === 'codex' && typeof item?.id === 'string') {
-        const id = item.id.trim().toLowerCase();
+      const id = item.id.trim().toLowerCase();
+      const slug = id.split('/').pop();
+      if (ownedBy === 'codex') {
         codexIds.add(id);
-        const slug = id.split('/').pop();
         if (slug) codexIds.add(slug);
+      } else if (ownedBy) {
+        nonCodexIds.add(id);
+        if (slug) nonCodexIds.add(slug);
       }
     }
-    modelsCache.set(baseUrl, { fetchedAt: now, codexIds });
-    return codexIds.has(raw);
+    const nextCache = { fetchedAt: now, codexIds, nonCodexIds };
+    modelsCache.set(baseUrl, nextCache);
+    return matchCachedModel(raw, nextCache);
   } catch {
     return false;
   }
@@ -399,6 +414,47 @@ function findLastIndex(list, predicate) {
     if (predicate(list[i])) return i;
   }
   return -1;
+}
+
+// Returns true when the request ends with a fresh user turn (not a pure tool-result continuation).
+// Injecting on a fresh user message never invalidates cached history or ongoing tool-call chains.
+export function isUserTurn(body, protocol) {
+  if (!body || typeof body !== 'object') return false;
+  const proto = String(protocol || '').trim().toLowerCase();
+
+  if (proto === 'chat') {
+    if (!Array.isArray(body.messages) || body.messages.length === 0) return false;
+    const last = body.messages[body.messages.length - 1];
+    return Boolean(last && last.role === 'user');
+  }
+
+  if (proto === 'anthropic') {
+    if (!Array.isArray(body.messages) || body.messages.length === 0) return false;
+    const last = body.messages[body.messages.length - 1];
+    if (!last || last.role !== 'user') return false;
+    if (typeof last.content === 'string') return true;
+    if (Array.isArray(last.content)) {
+      return last.content.some((part) => part && typeof part === 'object' && part.type !== 'tool_result');
+    }
+    return false;
+  }
+
+  if (proto === 'responses') {
+    if (typeof body.input === 'string') return true;
+    if (!Array.isArray(body.input) || body.input.length === 0) return false;
+    const last = body.input[body.input.length - 1];
+    return Boolean(last && last.role === 'user');
+  }
+
+  if (proto === 'gemini') {
+    if (!Array.isArray(body.contents) || body.contents.length === 0) return false;
+    const last = body.contents[body.contents.length - 1];
+    if (!last || (last.role && last.role !== 'user')) return false;
+    if (!Array.isArray(last.parts) || last.parts.length === 0) return false;
+    return last.parts.some((part) => part && typeof part === 'object' && !('functionResponse' in part));
+  }
+
+  return false;
 }
 
 // Appends the short quota note to the latest user turn (preserving system prompt prefix cache).
@@ -514,14 +570,21 @@ export async function onRequest(body, ctx, deps = {}) {
       return undefined;
     }
 
+    const forceAlways = options.alwaysInject === true;
+    const userTurn = isUserTurn(body, ctx?.protocol);
+    if (!forceAlways && !userTurn) {
+      report(ctx, 'skipped', 0);
+      return undefined;
+    }
+
+    const sessionKey = makeSessionKey(ctx);
+    const previous = sessionState.get(sessionKey);
+    const useThrottle = options.throttle === true;
     const minIntervalMs = Number.isFinite(options.remindIntervalMs) && options.remindIntervalMs >= 0
       ? options.remindIntervalMs
       : REMIND_MAX_INTERVAL_MS;
-    const forceAlways = options.alwaysInject === true;
-    const sessionKey = makeSessionKey(ctx);
-    const previous = sessionState.get(sessionKey);
 
-    if (!forceAlways && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs)) {
+    if (!forceAlways && useThrottle && !shouldRemind(previous, formatted.left, formatted.label, formatted.reset5hAt, snapshot.accountId, now, minIntervalMs)) {
       report(ctx, 'skipped', 0);
       return undefined;
     }

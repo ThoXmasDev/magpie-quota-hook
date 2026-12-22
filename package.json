@@ -1,7 +1,7 @@
 {
   "name": "magpie-quota-hook",
-  "version": "1.0.0",
-  "description": "Magpie async gateway hook that injects Codex 5-hour quota awareness into requests routed to Codex models across every connected agent.",
+  "version": "1.0.1",
+  "description": "Magpie async gateway hook that injects Codex 5-hour quota awareness into requests routed to Codex subscription models across every connected agent.",
   "author": "ThoXmas",
   "license": "MIT",
   "type": "module",
@@ -30,8 +30,8 @@
     "name": "Codex 额度提醒 (Quota Hook)",
     "hooks": "./hooks.js",
     "summary": {
-      "en": "Shows Codex 5h quota, reset countdown, and slack/pressure tags to any agent routing Codex models through Magpie.",
-      "zh": "让所有经 Magpie 调用 Codex 模型的 Agent 都能实时感知 5 小时剩余额度、重置倒计时与异常宽裕/紧张标签。"
+      "en": "Shows Codex 5h quota, reset countdown, and slack/pressure tags to any agent calling Codex-sourced GPT models through Magpie.",
+      "zh": "让所有经 Magpie 调用 Codex 来源 GPT 模型的 Agent 都能实时感知 5 小时剩余额度、重置倒计时与异常宽裕/紧张标签。"
     },
     "options": {
       "lang": "zh",

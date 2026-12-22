@@ -5,6 +5,7 @@ import {
   formatPercent,
   quotaLabel,
   formatSnapshotLine,
+  isUserTurn,
   injectNote,
   onRequest,
   resetInternalState,
@@ -195,7 +196,7 @@ test('onRequest skips non-codex models without fetching quotas', async () => {
   assert.equal(mock.calls.some((u) => u.includes('/v1/magpie/quotas')), false);
 });
 
-test('onRequest resolves bare model id via /v1/models and throttles repeated turns', async () => {
+test('onRequest resolves bare model id via /v1/models and injects on every user turn', async () => {
   resetInternalState();
   const quotas = {
     data: [
@@ -218,26 +219,85 @@ test('onRequest resolves bare model id via /v1/models and throttles repeated tur
   assert.match(out1.messages[0].content, /\[Codex额度\] 5小时额度剩余 68%｜2小时后重置/);
   assert.equal(first.reports[0].code, 'ready');
 
-  // Same session, same quota 1 minute later -> skipped
+  // Same session, same quota 1 minute later on a fresh user turn -> still injected
   const second = makeCtx({ model: 'gpt-6.3-astra', session: 's-1' });
   const body2 = { model: 'gpt-6.3-astra', messages: [{ role: 'user', content: 'turn 2' }] };
   const out2 = await onRequest(body2, second.ctx, { fetch: mock.fetchImpl, now: () => NOW + 60_000 });
-  assert.equal(out2, undefined);
-  assert.equal(second.reports[0].code, 'skipped');
+  assert.ok(out2);
+  assert.match(out2.messages[0].content, /\[Codex额度\] 5小时额度剩余 68%｜/);
+  assert.equal(second.reports[0].code, 'ready');
 
-  // Different session -> injected
-  const third = makeCtx({ model: 'codex/gpt-6.3-astra', session: 's-2' });
-  const body3 = { model: 'codex/gpt-6.3-astra', messages: [{ role: 'user', content: 'turn 1 s2' }] };
-  const out3 = await onRequest(body3, third.ctx, { fetch: mock.fetchImpl, now: () => NOW + 60_000 });
-  assert.ok(out3);
-  assert.equal(third.reports[0].code, 'ready');
+  // Optional throttle=true restores session-level suppression for unchanged turns
+  const throttled = makeCtx({
+    model: 'gpt-6.3-astra',
+    session: 's-1',
+    options: { lang: 'zh', magpieUrl: 'http://127.0.0.1:3425', throttle: true },
+  });
+  const body3 = { model: 'gpt-6.3-astra', messages: [{ role: 'user', content: 'turn 3' }] };
+  const out3 = await onRequest(body3, throttled.ctx, { fetch: mock.fetchImpl, now: () => NOW + 60_000 });
+  assert.equal(out3, undefined);
+  assert.equal(throttled.reports[0].code, 'skipped');
 
-  // Same session after 10 minutes -> reminder re-fires
-  const fourth = makeCtx({ model: 'gpt-6.3-astra', session: 's-1' });
-  const body4 = { model: 'gpt-6.3-astra', messages: [{ role: 'user', content: 'turn 3' }] };
-  const out4 = await onRequest(body4, fourth.ctx, { fetch: mock.fetchImpl, now: () => NOW + 11 * 60_000 });
+  // With throttle=true after 10 minutes -> reminder re-fires
+  const afterInterval = makeCtx({
+    model: 'gpt-6.3-astra',
+    session: 's-1',
+    options: { lang: 'zh', magpieUrl: 'http://127.0.0.1:3425', throttle: true },
+  });
+  const body4 = { model: 'gpt-6.3-astra', messages: [{ role: 'user', content: 'turn 4' }] };
+  const out4 = await onRequest(body4, afterInterval.ctx, { fetch: mock.fetchImpl, now: () => NOW + 11 * 60_000 });
   assert.ok(out4);
-  assert.equal(fourth.reports[0].code, 'ready');
+  assert.equal(afterInterval.reports[0].code, 'ready');
+});
+
+test('isUserTurn and onRequest skip pure tool-result continuations unless alwaysInject is true', async () => {
+  // Protocol checks
+  assert.equal(isUserTurn({ messages: [{ role: 'user', content: 'hi' }, { role: 'tool', content: 'ok' }] }, 'chat'), false);
+  assert.equal(isUserTurn({ messages: [{ role: 'user', content: 'hi' }] }, 'chat'), true);
+
+  assert.equal(isUserTurn({ messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'ok' }] }] }, 'anthropic'), false);
+  assert.equal(isUserTurn({ messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'ok' }, { type: 'text', text: 'next' }] }] }, 'anthropic'), true);
+
+  assert.equal(isUserTurn({ input: [{ role: 'user', content: 'hi' }, { type: 'function_call_output', output: 'ok' }] }, 'responses'), false);
+  assert.equal(isUserTurn({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] }, 'responses'), true);
+
+  assert.equal(isUserTurn({ contents: [{ role: 'user', parts: [{ functionResponse: { name: 'fn' } }] }] }, 'gemini'), false);
+  assert.equal(isUserTurn({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, 'gemini'), true);
+
+  resetInternalState();
+  const quotas = {
+    data: [
+      {
+        provider: 'codex',
+        kind: 'subscription',
+        pin: 'codex/aaa111',
+        windows: [{ name: '5 hours', remaining: 82, resetsAt: TWO_HOURS_LATER }],
+      },
+    ],
+  };
+  const mock = makeMockFetch({ quotas });
+
+  const toolBody = {
+    model: 'codex/gpt-6.3-astra',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'check files' }] },
+      { type: 'function_call_output', call_id: 'c1', output: 'done' },
+    ],
+  };
+  const skipped = makeCtx({ protocol: 'responses', model: 'codex/gpt-6.3-astra', session: 't-1' });
+  const outSkip = await onRequest(toolBody, skipped.ctx, { fetch: mock.fetchImpl, now: () => NOW });
+  assert.equal(outSkip, undefined);
+  assert.deepEqual(skipped.reports, [{ code: 'skipped', bytes: 0 }]);
+
+  const forced = makeCtx({
+    protocol: 'responses',
+    model: 'codex/gpt-6.3-astra',
+    session: 't-1',
+    options: { lang: 'zh', magpieUrl: 'http://127.0.0.1:3425', alwaysInject: true },
+  });
+  const outForce = await onRequest(structuredClone(toolBody), forced.ctx, { fetch: mock.fetchImpl, now: () => NOW });
+  assert.ok(outForce);
+  assert.equal(forced.reports[0].code, 'ready');
 });
 
 test('onRequest fails open when magpie quota endpoint fails', async () => {
@@ -249,4 +309,63 @@ test('onRequest fails open when magpie quota endpoint fails', async () => {
 
   assert.equal(res, undefined);
   assert.deepEqual(reports, [{ code: 'unavailable', bytes: 0 }]);
+});
+
+test('onRequest matches fallback Codex bare names only when not owned by another provider', async () => {
+  resetInternalState();
+  const quotas = {
+    data: [
+      {
+        provider: 'codex',
+        kind: 'subscription',
+        pin: 'codex/aaa111',
+        windows: [{ name: '5 hours', remaining: 75, resetsAt: TWO_HOURS_LATER }],
+      },
+    ],
+  };
+
+  // Fallback bare name omitted from /v1/models -> matched
+  const mock1 = makeMockFetch({
+    quotas,
+    models: {
+      data: [
+        { id: 'codex/gpt-6.3-astra', owned_by: 'codex' },
+        { id: 'openai/gpt-reserve', owned_by: 'openai' },
+      ],
+    },
+  });
+  const a = makeCtx({ model: 'gpt-5.6-sol', session: 'fb-1' });
+  const outA = await onRequest({ model: 'gpt-5.6-sol', messages: [{ role: 'user', content: 'hi' }] }, a.ctx, {
+    fetch: mock1.fetchImpl,
+    now: () => NOW,
+  });
+  assert.ok(outA);
+  assert.match(outA.messages[0].content, /\[Codex额度\] 5小时额度剩余 75%/);
+
+  // Same bare name claimed by a non-codex provider in /v1/models -> skipped
+  const b = makeCtx({ model: 'gpt-reserve', session: 'fb-2' });
+  const outB = await onRequest({ model: 'gpt-reserve', messages: [{ role: 'user', content: 'hi' }] }, b.ctx, {
+    fetch: mock1.fetchImpl,
+    now: () => NOW,
+  });
+  assert.equal(outB, undefined);
+  assert.equal(b.reports[0].code, 'skipped');
+
+  // Explicit non-codex prefix -> skipped even for fallback name
+  const c = makeCtx({ model: 'openai/gpt-5.6-sol', session: 'fb-3' });
+  const outC = await onRequest({ model: 'openai/gpt-5.6-sol', messages: [{ role: 'user', content: 'hi' }] }, c.ctx, {
+    fetch: mock1.fetchImpl,
+    now: () => NOW,
+  });
+  assert.equal(outC, undefined);
+  assert.equal(c.reports[0].code, 'skipped');
+
+  // codex-auto-review bare name omitted from /v1/models -> matched
+  const d = makeCtx({ model: 'codex-auto-review', session: 'fb-4' });
+  const outD = await onRequest({ model: 'codex-auto-review', messages: [{ role: 'user', content: 'review' }] }, d.ctx, {
+    fetch: mock1.fetchImpl,
+    now: () => NOW,
+  });
+  assert.ok(outD);
+  assert.equal(d.reports[0].code, 'ready');
 });
