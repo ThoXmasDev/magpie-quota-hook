@@ -1,16 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
     <linearGradient id="hqHeart" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2B3640"/>
-      <stop offset="100%" stop-color="#1E2930"/>
-    </linearGradient>
-    <linearGradient id="hqEcg" gradientUnits="userSpaceOnUse" x1="40" y1="62.5" x2="88" y2="62.5">
-      <stop offset="0%" stop-color="#34D399"/>
-      <stop offset="32%" stop-color="#34D399"/>
-      <stop offset="39%" stop-color="#F43F5E"/>
-      <stop offset="48%" stop-color="#EF4444"/>
-      <stop offset="56%" stop-color="#34D399"/>
-      <stop offset="100%" stop-color="#34D399"/>
+      <stop offset="0%" stop-color="#6E7785"/>
+      <stop offset="100%" stop-color="#57606D"/>
     </linearGradient>
     <clipPath id="hqClip">
       <path d="M 64 51.5 L 58.2 45.7 Q 54.5 42.0 50.8 45.7 L 42.2 54.3 Q 37.2 59.3 42.2 64.3 L 60.4 82.5 Q 64.0 86.1 67.6 82.5 L 85.8 64.3 Q 90.8 59.3 85.8 54.3 L 77.2 45.7 Q 73.5 42.0 69.8 45.7 Z"/>
@@ -22,8 +14,9 @@
   <path d="M 27.96 38.76 A 44 44 0 0 1 88.61 27.52" fill="none" stroke="#ECEEF2" stroke-width="9" stroke-linecap="round"/>
   <path d="M 107.83 60.17 A 44 44 0 1 1 20.17 67.83" fill="none" stroke="#6B7280" stroke-width="9" stroke-linecap="round"/>
   <path d="M 93.44 96.70 A 44 44 0 0 1 20.17 67.83" fill="none" stroke="#ECEEF2" stroke-width="9" stroke-linecap="round"/>
-  <path d="M 64 51.5 L 58.2 45.7 Q 54.5 42.0 50.8 45.7 L 42.2 54.3 Q 37.2 59.3 42.2 64.3 L 60.4 82.5 Q 64.0 86.1 67.6 82.5 L 85.8 64.3 Q 90.8 59.3 85.8 54.3 L 77.2 45.7 Q 73.5 42.0 69.8 45.7 Z" fill="url(#hqHeart)" stroke="#34D399" stroke-opacity="0.45" stroke-width="2"/>
+  <path d="M 64 51.5 L 58.2 45.7 Q 54.5 42.0 50.8 45.7 L 42.2 54.3 Q 37.2 59.3 42.2 64.3 L 60.4 82.5 Q 64.0 86.1 67.6 82.5 L 85.8 64.3 Q 90.8 59.3 85.8 54.3 L 77.2 45.7 Q 73.5 42.0 69.8 45.7 Z" fill="url(#hqHeart)"/>
   <g clip-path="url(#hqClip)">
-    <path d="M 40.5 62.5 L 55.2 62.5 L 58.8 51.8 L 63.1 70.6 L 66.8 62.5 L 70.8 62.5 L 73.8 56.2 L 77.0 67.2 L 79.8 62.5 L 87.5 62.5" fill="none" stroke="url(#hqEcg)" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 38.0 62.5 L 57.0 62.5 L 61.0 54.4 L 66.8 71.0 L 70.4 62.5 L 75.0 62.5 L 77.2 59.7 L 79.4 64.8 L 81.2 62.5 L 90.0 62.5" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
+  <path d="M 64 51.5 L 58.2 45.7 Q 54.5 42.0 50.8 45.7 L 42.2 54.3 Q 37.2 59.3 42.2 64.3 L 60.4 82.5 Q 64.0 86.1 67.6 82.5 L 85.8 64.3 Q 90.8 59.3 85.8 54.3 L 77.2 45.7 Q 73.5 42.0 69.8 45.7 Z" fill="none" stroke="#ECEEF2" stroke-width="2.2" stroke-linejoin="round"/>
 </svg>
