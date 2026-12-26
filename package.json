@@ -25,7 +25,15 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/ThoXmasDev/magpie-quota-hook.git"
+    "url": "git+https://github.com/ThoXmasDev/magpie-quota-hook.git"
+  },
+  "homepage": "https://github.com/ThoXmasDev/magpie-quota-hook#readme",
+  "bugs": {
+    "url": "https://github.com/ThoXmasDev/magpie-quota-hook/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "magpie": {
     "name": "Codex 额度提醒 (Quota Hook)",

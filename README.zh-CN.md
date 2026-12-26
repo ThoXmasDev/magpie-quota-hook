@@ -28,7 +28,13 @@
 
 ## 安装
 
-从 GitHub 安装：
+从 npm 安装（推荐，支持在 Magpie 详情页点赞 `♡` 与查看版本更新记录）：
+
+```bash
+magpie plugin add magpie-quota-hook
+```
+
+或从 GitHub 安装：
 
 ```bash
 magpie plugin add github:ThoXmasDev/magpie-quota-hook
