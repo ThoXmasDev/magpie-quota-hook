@@ -214,15 +214,11 @@ export function quotaLabel(left, minutes, lang = 'zh', poolSize = 1) {
     if (ratio <= 0.25) return softenCritical ? 'tight quota' : 'critical quota';
     if (ratio <= 0.5) return 'tight quota';
     if (left < 5) return '';
-    if (ratio >= 4) return 'ample quota';
-    if (ratio >= 2) return 'generous quota';
     return '';
   }
   if (ratio <= 0.25) return softenCritical ? '额度紧张' : '极度紧张';
   if (ratio <= 0.5) return '额度紧张';
   if (left < 5) return '';
-  if (ratio >= 4) return '极度宽裕';
-  if (ratio >= 2) return '额度宽裕';
   return '';
 }
 
@@ -235,13 +231,11 @@ export function weeklyQuotaLabel(left, minutes, lang = 'zh', poolSize = 1) {
     if (ratio <= 0.25) return softenCritical ? 'tight weekly quota' : 'critical weekly quota';
     if (ratio <= 0.5) return 'tight weekly quota';
     if (left < 5) return '';
-    if (ratio >= 4) return 'ample weekly quota';
     return '';
   }
   if (ratio <= 0.25) return softenCritical ? '周额度紧张' : '周额度极度紧张';
   if (ratio <= 0.5) return '周额度紧张';
   if (left < 5) return '';
-  if (ratio >= 4) return '周额度极度宽裕';
   return '';
 }
 

@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-一个轻量的 **Magpie 异步网关请求钩子插件**（`onRequest`）：只要请求经过 Magpie 调用 **Codex 来源的 GPT 模型**（无论带不带 `codex/` 前缀），无论调用方是 **DSH**、**Claude Code**、**Antigravity**、**Hermes** 等其他 Agent，还是 **Codex 本体**，都能实时感知 5 小时与 7 天周额度、最早重置倒计时以及异常紧张/极度宽裕标签。
+一个轻量的 **Magpie 异步网关请求钩子插件**（`onRequest`）：只要请求经过 Magpie 调用 **Codex 来源的 GPT 模型**（无论带不带 `codex/` 前缀），无论调用方是 **DSH**、**Claude Code**、**Antigravity**、**Hermes** 等其他 Agent，还是 **Codex 本体**，都能实时感知 5 小时与 7 天周额度、最早重置倒计时以及额度紧张提示。
 
 > 如果你不走 Magpie，只用原生 Codex 登录，请使用独立的 [`codex-quota-hook`](https://github.com/ThoXmasDev/codex-quota-hook)；本插件在 Magpie 中启用时，它会自动静默让位，避免重复注入。
 
@@ -16,10 +16,9 @@
   - 单号：`5小时额度剩余 68%｜2小时后重置`
   - 多号：`5小时额度剩余 99.5%（2个号合计）｜最早2小时后重置`
   - 部分未知：`5小时已知剩余 60%（2个号中1个未知）｜最早2小时后重置`
-  - 周额度（每次用户发消息都会附带，健康时不加多余标签；偏紧或快重置仍剩余大量时追加状态标签）：
+  - 周额度（每次用户发消息都会附带，仅在额度偏紧时追加状态标签）：
     - 健康：`…｜周剩余 78%（最早4天20小时后重置）`
     - 紧张：`…｜周剩余 28%（最早4天20小时后重置｜周额度紧张）`
-    - 极度宽裕：`…｜周剩余 65%（最早1天后重置｜周额度极度宽裕）`
 - **多号阈值软化（`≥ 5` 个号）**：当可读账号数 ≥ 5 且合计剩余额度 ≥ 1 个完整号时，将“极度紧张”软化为“额度紧张”。
 - **每次提问实时可见，工具续传尾追加保缓存**：绝不改动 `system`、`model`、`stream`、`tools`、`tool_choice`，也绝不回改历史中的旧 `user` 消息。
   - 用户发新消息时，默认每次都会把一行短提示附到最新 `user` 消息末尾（无论新旧会话、刚切模型还是第几轮提问都能看到实时额度；设 `throttle: true` 可按变化幅度/间隔节流）。
@@ -69,7 +68,7 @@ magpie plugin options magpie-quota-hook '{"lang":"zh","magpieUrl":"http://127.0.
 | `allowRemote` | `false` | 若使用非本机网关地址，需显式设为 `true`。 |
 | `apiKey` | `""` | 网关开启鉴权时的 Bearer Token。 |
 | `cacheTtlMs` | `20000` | 额度内存缓存时长（毫秒）。 |
-| `throttle` | `false` | 可选：设为 `true` 时恢复按会话节流（变化 ≥ 5%/3%/1%、标签/重置点变化或超过 `remindIntervalMs` 才重发）。 |
+| `throttle` | `false` | 可选：设为 `true` 时恢复按会话节流（额度变化 ≥ 5%/3%/1%、紧张标签/重置点变化或超过 `remindIntervalMs` 才重发）。 |
 | `remindIntervalMs` | `600000` | 启用 `throttle: true` 时的兜底提醒间隔（默认 10 分钟）。 |
 | `alwaysInject` | `false` | 设为 `true` 时跳过节流，连每次纯工具结果续传请求都在末尾追加提示。 |
 | `gatewayTimeoutMs` | `1000` | Magpie 钩子超时预算（100–30000 毫秒）。 |

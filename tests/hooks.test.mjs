@@ -106,10 +106,10 @@ test('normalizeMagpieQuotas aggregates codex pool and never retains emails', () 
   assert.equal(JSON.stringify(snap).includes('example.com'), false);
 
   const line = formatSnapshotLine(snap, 'zh', NOW);
-  assert.equal(line.text, '5小时额度剩余 99.5%（2个号合计）｜最早2小时后重置｜额度宽裕');
+  assert.equal(line.text, '5小时额度剩余 99.5%（2个号合计）｜最早2小时后重置');
 
   const lineEn = formatSnapshotLine(snap, 'en', NOW);
-  assert.equal(lineEn.text, 'Codex 5h quota remaining 99.5% (2 accounts) | next reset in 2h | generous quota');
+  assert.equal(lineEn.text, 'Codex 5h quota remaining 99.5% (2 accounts) | next reset in 2h');
 });
 
 test('partial unknown pool accounts format correctly', () => {
@@ -163,8 +163,8 @@ test('weeklyQuotaLabel and countdown handle tight, critical, softened, ample, an
   assert.equal(weeklyQuotaLabel(20, 9000, 'zh', 5), '周额度紧张');
   assert.equal(weeklyQuotaLabel(19, 9000, 'zh', 5), '周额度极度紧张');
   // Ample (60% left with 1d = 1440m left -> ratio ~4.2 >= 4)
-  assert.equal(weeklyQuotaLabel(60, 1440, 'zh', 2), '周额度极度宽裕');
-  assert.equal(weeklyQuotaLabel(60, 1440, 'en', 2), 'ample weekly quota');
+  assert.equal(weeklyQuotaLabel(60, 1440, 'zh', 2), '');
+  assert.equal(weeklyQuotaLabel(60, 1440, 'en', 2), '');
   // Low balance guard: < 5% never labeled ample even minutes before reset
   assert.equal(weeklyQuotaLabel(4, 30, 'zh', 1), '');
 });
@@ -196,8 +196,8 @@ test('normalizeMagpieQuotas and formatSnapshotLine include 7-day weekly quota on
   const snap = normalizeMagpieQuotas(payloadHealthy, NOW);
   assert.equal(snap.week.readableCount, 2);
   assert.equal(snap.week.unknownCount, 0);
-  assert.equal(formatSnapshotLine(snap, 'zh', NOW).text, '5小时额度剩余 95.5%（2个号合计）｜最早2小时后重置｜额度宽裕｜周剩余 78%（最早4天20小时后重置）');
-  assert.equal(formatSnapshotLine(snap, 'en', NOW).text, 'Codex 5h quota remaining 95.5% (2 accounts) | next reset in 2h | generous quota | 7d remaining 78% (next reset in 4d 20h)');
+  assert.equal(formatSnapshotLine(snap, 'zh', NOW).text, '5小时额度剩余 95.5%（2个号合计）｜最早2小时后重置｜周剩余 78%（最早4天20小时后重置）');
+  assert.equal(formatSnapshotLine(snap, 'en', NOW).text, 'Codex 5h quota remaining 95.5% (2 accounts) | next reset in 2h | 7d remaining 78% (next reset in 4d 20h)');
 
   // Tight weekly quota appends label
   const payloadTight = structuredClone(payloadHealthy);
@@ -206,13 +206,13 @@ test('normalizeMagpieQuotas and formatSnapshotLine include 7-day weekly quota on
   const snapTight = normalizeMagpieQuotas(payloadTight, NOW);
   assert.match(formatSnapshotLine(snapTight, 'zh', NOW).text, /｜周剩余 28%（最早4天20小时后重置｜周额度紧张）$/);
 
-  // Ample weekly quota near reset appends label
+  // Ample weekly quota near reset stays quiet
   const reset7dSoon = '2026-12-21T16:00:00+08:00'; // 1d after NOW
   const payloadAmple = structuredClone(payloadHealthy);
   payloadAmple.data[0].windows[1] = { name: '7 days', remaining: 60, resetsAt: reset7dSoon };
   payloadAmple.data[1].windows[1] = { name: '7 days', remaining: 70, resetsAt: reset7dSoon };
   const snapAmple = normalizeMagpieQuotas(payloadAmple, NOW);
-  assert.match(formatSnapshotLine(snapAmple, 'zh', NOW).text, /｜周剩余 65%（最早1天后重置｜周额度极度宽裕）$/);
+  assert.match(formatSnapshotLine(snapAmple, 'zh', NOW).text, /｜周剩余 65%（最早1天后重置）$/);
 
   // Partial unknown on 7d window
   const payloadPartial = structuredClone(payloadHealthy);
